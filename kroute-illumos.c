@@ -133,6 +133,8 @@ struct kif {
 	struct kif_kr6_head	 kroute6_l;
 };
 
+typedef struct mib_item_s mib_item_t;
+
 int	ktable_new(u_int, u_int, char *, int);
 void	ktable_free(u_int);
 void	ktable_destroy(struct ktable *);
@@ -163,6 +165,8 @@ int	kif_compare(struct kif *, struct kif *);
 void	kr_fib_update_prio(u_int, u_int8_t);
 int	kroute_post_insert(struct ktable *, struct kroute *,
 	    struct kroute *);
+int	kroute6_post_insert(struct ktable *, struct kroute6 *,
+	    struct kroute6 *);
 
 static char *octetstr(const Octet_t *, int, char *, uint_t);
 
@@ -218,6 +222,8 @@ int		send_rtmsg(int, int, struct ktable *, struct kroute *);
 int		send_rt6msg(int, int, struct ktable *, struct kroute6 *);
 int		dispatch_rtmsg(void);
 int		fetchtable(struct ktable *, int);
+int		fetchtable4(struct ktable *, int, mib_item_t *);
+int		fetchtable6(struct ktable *, int, mib_item_t *);
 int		fetchifs(int);
 int		dispatch_rtmsg_addr(struct rt_msghdr *,
 		    struct sockaddr *[RTAX_MAX], struct ktable *);
@@ -553,13 +559,13 @@ kr4_change(struct ktable *kt, struct kroute_full *kl)
 	return (0);
 }
 
-typedef struct mib_item_s {
+struct mib_item_s {
 	struct mib_item_s *next_item;
 	long group;
 	long mib_id;
 	long length;
 	intmax_t *valp;
-} mib_item_t;
+};
 
 static void
 mibfree(mib_item_t *item)
@@ -694,53 +700,38 @@ mibget(int sd)
 }
 
 int
-fetchtable(struct ktable *kt, int init)
+fetchtable4(struct ktable *kt, int init, mib_item_t *item0)
 {
-	int 			sd;
-	mib2_ipRouteEntry_t	*rp;
-	size_t			rentsz = 0;
-	mib_item_t		*item0 = NULL, *item;
-	struct kroute	*kr = NULL, *kru;
-	int			ire_type, ire_flags;
-	int 			rc;
-	int			insert;
-	char			ifname[LIFNAMSIZ + 1];
+	size_t rentsz = 0;
 
-	log_warnx("%s: refreshing full table from mib2", __func__);
-
-	sd = open("/dev/ip", O_RDWR);
-	if (sd == -1) {
-		log_warn("%s: open(/dev/ip)", __func__);
+	if (item0 == NULL) {
 		return (-1);
 	}
 
-	item0 = mibget(sd);
-	if (item0 == NULL) {
-		rc = -1;
-		goto done;
-	}
-
-	for (item = item0; item != NULL; item = item->next_item) {
+	for (mib_item_t *item = item0; item != NULL; item = item->next_item) {
 		if (item->mib_id != 0)
 			continue;
+
 		if (item->group == MIB2_IP) {
 			rentsz = ((mib2_ip_t *)item->valp)->ipRouteEntrySize;
-			break;
 		}
 	}
+
 	if (rentsz == 0) {
-		rc = -1;
-		goto done;
+		return (-1);
 	}
-	for (item = item0; item != NULL; item = item->next_item) {
+
+	for (mib_item_t *item = item0; item != NULL; item = item->next_item) {
 		if (item->group != MIB2_IP ||
-		    item->mib_id != MIB2_IP_ROUTE)
+		    item->mib_id != MIB2_IP_ROUTE) {
 			continue;
-		for (rp = (mib2_ipRouteEntry_t *)item->valp;
+		}
+
+		for (mib2_ipRouteEntry_t *rp = (mib2_ipRouteEntry_t *)item->valp;
 		    (char *)rp < (char *)item->valp + item->length;
 		    rp = (mib2_ipRouteEntry_t *)((char *)rp + rentsz)) {
-			ire_type = rp->ipRouteInfo.re_ire_type;
-			ire_flags = rp->ipRouteInfo.re_flags;
+			int ire_type = rp->ipRouteInfo.re_ire_type;
+			int ire_flags = rp->ipRouteInfo.re_flags;
 
 			if (ire_type != IRE_DEFAULT &&
 			    ire_type != IRE_PREFIX &&
@@ -749,13 +740,13 @@ fetchtable(struct ktable *kt, int init)
 			    (ire_type & IRE_INTERFACE) == 0)
 				continue;
 
+			struct kroute *kr;
 			if ((kr = calloc(1, sizeof(struct kroute))) ==
 			    NULL) {
 				log_warn("%s", __func__);
-				rc = -1;
-				goto done;
+				return (-1);
 			}
-			insert = 1;
+			int insert = 1;
 
 			kr->priority = 0;
 			if (ire_flags & RTF_PROTO2)
@@ -771,8 +762,8 @@ fetchtable(struct ktable *kt, int init)
 				    (struct sockaddr *)&sin);
 			}
 
-			kru = kroute_find(kt, kr->prefix, kr->prefixlen,
-			    kr->priority);
+			struct kroute *kru = kroute_find(kt, kr->prefix,
+			    kr->prefixlen, kr->priority);
 			if (kru != NULL) {
 				free(kr);
 				kr = kru;
@@ -789,6 +780,7 @@ fetchtable(struct ktable *kt, int init)
 				kr->flags |= F_CONNECTED;
 			kr->nexthop.s_addr = rp->ipRouteNextHop;
 
+			char ifname[LIFNAMSIZ + 1];
 			octetstr(&rp->ipRouteIfIndex, 'a',
 			    ifname, sizeof (ifname));
 			if (strlen(ifname) > 0)
@@ -808,6 +800,172 @@ fetchtable(struct ktable *kt, int init)
 				kroute_post_insert(kt, kr, NULL);
 		}
 		break;
+	}
+
+	return (0);
+}
+
+int
+fetchtable6(struct ktable *kt, int init, mib_item_t *item0)
+{
+	size_t rentsz = 0;
+
+	if (item0 == NULL) {
+		return (-1);
+	}
+
+	for (mib_item_t *item = item0; item != NULL; item = item->next_item) {
+		if (item->mib_id != 0)
+			continue;
+
+		if (item->group == MIB2_IP6) {
+			mib2_ipv6IfStatsEntry_t *ip6 =
+			    (mib2_ipv6IfStatsEntry_t *)item->valp;
+
+			rentsz = ip6->ipv6RouteEntrySize;
+		}
+	}
+
+	if (rentsz == 0) {
+		return (-1);
+	}
+
+	for (mib_item_t *item = item0; item != NULL; item = item->next_item) {
+		if (item->group != MIB2_IP6 ||
+		    item->mib_id != MIB2_IP6_ROUTE) {
+			continue;
+		}
+
+		for (mib2_ipv6RouteEntry_t *rp =
+		    (mib2_ipv6RouteEntry_t *)item->valp;
+		    (char *)rp < (char *)item->valp + item->length;
+		    rp = (mib2_ipv6RouteEntry_t *)((char *)rp + rentsz)) {
+			int ire_type = rp->ipv6RouteInfo.re_ire_type;
+			int ire_flags = rp->ipv6RouteInfo.re_flags;
+
+			if (ire_type != IRE_DEFAULT &&
+			    ire_type != IRE_PREFIX &&
+			    ire_type != IRE_HOST &&
+			    ire_type != IRE_LOCAL &&
+			    (ire_type & IRE_INTERFACE) == 0) {
+				continue;
+			}
+
+			/*
+			 * XXX Every IPv6 interface ends up with an identical
+			 * fe80::/10 route (it's possible the scope ID differs
+			 * and is relevant here?).  It's not clear that we want
+			 * or need to represent any of the link local addresses
+			 * here?  If we do want to do that, we presumably need
+			 * to account for the fact that the destination route
+			 * for an IRE is not actually unique.
+			 */
+			if (ire_type == IRE_LOCAL || (ire_type & IRE_INTERFACE)) {
+				struct in6_addr ina;
+				inet6applymask(&ina, &rp->ipv6RouteDest, 10);
+
+				if (ina.s6_addr[0] == 0xfe &&
+				    ina.s6_addr[1] == 0x80) {
+					continue;
+				}
+			}
+
+			struct kroute6 *kr;
+			if ((kr = calloc(1, sizeof(struct kroute6))) ==
+			    NULL) {
+				log_warn("%s", __func__);
+				return (-1);
+			}
+			int insert = 1;
+
+			kr->priority = 0;
+			if (ire_flags & RTF_PROTO2)
+				kr->priority = kr_state.fib_prio;
+			kr->prefix = rp->ipv6RouteDest;
+			if (ire_flags & RTF_HOST) {
+				kr->prefixlen = 128;
+			} else {
+				kr->prefixlen = rp->ipv6RoutePfxLength;
+			}
+
+			struct kroute6 *kru = kroute6_find(kt, &kr->prefix,
+			    kr->prefixlen, kr->priority);
+			if (kru != NULL) {
+				free(kr);
+				kr = kru;
+				insert = 0;
+			}
+
+			if (ire_flags & RTF_STATIC)
+				kr->flags |= F_STATIC;
+			if (ire_flags & RTF_BLACKHOLE)
+				kr->flags |= F_BLACKHOLE;
+			if (ire_flags & RTF_REJECT)
+				kr->flags |= F_REJECT;
+			if (ire_type == IRE_LOCAL || (ire_type & IRE_INTERFACE))
+				kr->flags |= F_CONNECTED;
+			kr->nexthop = rp->ipv6RouteNextHop;
+
+			char ifname[LIFNAMSIZ + 1];
+			octetstr(&rp->ipv6RouteIfIndex, 'a',
+			    ifname, sizeof (ifname));
+			if (strlen(ifname) > 0)
+				kr->ifindex = if_nametoindex(ifname);
+
+			if (insert && (ire_flags & RTF_PROTO2)) {
+				char buf[INET6_ADDRSTRLEN];
+
+				log_warnx("deleting pre-existing route to %s/%u",
+				    inet_ntop(AF_INET6, &kr->prefix,
+				    buf, sizeof (buf)), kr->prefixlen);
+				send_rt6msg(kr_state.fd, RTM_DELETE, kt, kr);
+				free(kr);
+				continue;
+			}
+
+			if (insert)
+				kroute6_insert(kt, kr);
+			else
+				kroute6_post_insert(kt, kr, NULL);
+		}
+		break;
+	}
+
+	return (0);
+}
+
+int
+fetchtable(struct ktable *kt, int init)
+{
+	int 			sd;
+	size_t			rentsz = 0, rentsz6 = 0;
+	mib_item_t		*item0 = NULL, *item;
+	struct kroute	*kr = NULL, *kru;
+	int 			rc;
+	int			insert;
+
+	log_warnx("%s: refreshing full table from mib2", __func__);
+
+	sd = open("/dev/ip", O_RDWR);
+	if (sd == -1) {
+		log_warn("%s: open(/dev/ip)", __func__);
+		return (-1);
+	}
+
+	item0 = mibget(sd);
+	if (item0 == NULL) {
+		rc = -1;
+		goto done;
+	}
+
+	if (fetchtable4(kt, init, item0) != 0) {
+		rc = -1;
+		goto done;
+	}
+
+	if (fetchtable6(kt, init, item0) != 0) {
+		rc = -1;
+		goto done;
 	}
 
 	rc = 0;
@@ -2138,8 +2296,6 @@ int
 kroute6_insert(struct ktable *kt, struct kroute6 *kr)
 {
 	struct kroute6	*krm;
-	struct knexthop	*h;
-	struct in6_addr		 ina, inb;
 
 	if ((krm = RB_INSERT(kroute6_tree, &kt->krt6, kr)) != NULL) {
 		/* multipath route, add at end of list */
@@ -2148,6 +2304,16 @@ kroute6_insert(struct ktable *kt, struct kroute6 *kr)
 		krm->next = kr;
 		kr->next = NULL; /* to be sure */
 	}
+
+	return (kroute6_post_insert(kt, kr, krm));
+}
+
+int
+kroute6_post_insert(struct ktable *kt, struct kroute6 *kr,
+    struct kroute6 *krm)
+{
+	struct knexthop	*h;
+	struct in6_addr		 ina, inb;
 
 	/* XXX this is wrong for nexthop validated via BGP */
 	if (!(kr->flags & F_BGPD)) {
@@ -2160,9 +2326,19 @@ kroute6_insert(struct ktable *kt, struct kroute6 *kr)
 					knexthop_validate(kt, h);
 			}
 
-		if (kr->flags & F_CONNECTED)
-			if (kif_kr6_insert(kr) == -1)
+		if (kr->flags & F_CONNECTED) {
+			char buf[INET6_ADDRSTRLEN];
+
+			log_warnx("%s: post insert connected %s/%u idx %u", __func__,
+			    inet_ntop(AF_INET6, &kr->prefix, buf, sizeof (buf)),
+			    kr->prefixlen,
+			    kr->ifindex);
+
+			if (kif_kr6_insert(kr) == -1) {
+				log_warnx("%s: kif_kr6_insert() failed", __func__);
 				return (-1);
+			}
+		}
 
 		if (krm == NULL)
 			/* redistribute multipath routes only once */
@@ -2225,6 +2401,7 @@ kroute6_remove(struct ktable *kt, struct kroute6 *kr)
 
 	if (kr->flags & F_CONNECTED)
 		if (kif_kr6_remove(kr) == -1) {
+			log_warnx("%s: kif_kr6_remove() failed", __func__);
 			free(kr);
 			return (-1);
 		}
@@ -2438,8 +2615,10 @@ kif_kr6_insert(struct kroute6 *kr)
 	}
 
 	if (kr->kif != NULL && kr->kif != kif) {
-		if ((rc = kif_kr6_remove(kr)) == -1)
+		if ((rc = kif_kr6_remove(kr)) == -1) {
+			log_warnx("%s: kif_kr6_remove() failed", __func__);
 			return (rc);
+		}
 	}
 
 	if (kr->kif == NULL) {
@@ -2473,8 +2652,13 @@ kif_kr6_remove(struct kroute6 *kr)
 		;	/* nothing */
 
 	if (kkr6 == NULL) {
-		log_warnx("%s: can't remove connected route from interface "
-		    "with index %u: not found", __func__, kr->ifindex);
+		char buf[INET6_ADDRSTRLEN];
+
+		log_warnx("%s: can't remove connected route %s/%u from interface "
+		    "with index %u: not found", __func__,
+		    inet_ntop(AF_INET6, &kr->prefix, buf, sizeof (buf)),
+		    kr->prefixlen,
+		    kr->ifindex);
 		return (-1);
 	}
 
@@ -3705,13 +3889,17 @@ add4:
 
 				if ((oflags & F_CONNECTED) &&
 				    !(flags & F_CONNECTED)) {
-					kif_kr6_remove(kr6);
+					if (kif_kr6_remove(kr6) != 0) {
+						log_warnx("%s: kif_kr6_remove() failed", __func__);
+					}
 					kr_redistribute6(IMSG_NETWORK_ADD,
 					    kt, kr6);
 				}
 				if ((flags & F_CONNECTED) &&
 				    !(oflags & F_CONNECTED)) {
-					kif_kr6_insert(kr6);
+					if (kif_kr6_insert(kr6) != 0) {
+						log_warnx("%s: kif_kr6_insert() failed", __func__);
+					}
 					kr_redistribute6(IMSG_NETWORK_ADD,
 					    kt, kr6);
 				}
