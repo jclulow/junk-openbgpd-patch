@@ -1211,6 +1211,7 @@ kr_show_route(struct imsg *imsg)
 	struct bgpd_addr	*addr;
 	int			 flags;
 	sa_family_t		 af;
+	struct ctl_kroute_req	 req;
 	struct ctl_show_nexthop	 snh;
 	struct knexthop	*h;
 	struct kif		*kif;
@@ -1219,8 +1220,7 @@ kr_show_route(struct imsg *imsg)
 
 	switch (imsg->hdr.type) {
 	case IMSG_CTL_KROUTE:
-		if (imsg->hdr.len != IMSG_HEADER_SIZE + sizeof(flags) +
-		    sizeof(af)) {
+		if (imsg->hdr.len != IMSG_HEADER_SIZE + sizeof(struct ctl_kroute_req)) {
 			log_warnx("%s: wrong imsg len", __func__);
 			break;
 		}
@@ -1230,8 +1230,9 @@ kr_show_route(struct imsg *imsg)
 			    imsg->hdr.peerid);
 			break;
 		}
-		memcpy(&flags, imsg->data, sizeof(flags));
-		memcpy(&af, (char *)imsg->data + sizeof(flags), sizeof(af));
+		memcpy(&req, imsg->data, sizeof(req));
+		flags = req.flags;
+		af = req.af;
 		if (!af || af == AF_INET)
 			RB_FOREACH(kr, kroute_tree, &kt->krt) {
 				if (flags && (kr->flags & flags) == 0)
@@ -1978,6 +1979,7 @@ kroute_insert(struct ktable *kt, struct kroute *kr)
 		krm->next = kr;
 		kr->next = NULL; /* to be sure */
 	}
+
 	return (kroute_post_insert(kt, kr, krm));
 }
 
